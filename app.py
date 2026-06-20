@@ -3,10 +3,13 @@ HandBrake Transcode Dashboard - Flask Web Application
 Runs on port 5000, accessible at http://192.168.86.70:5000
 """
 
+import hashlib
 import os
 import json
 import sqlite3
 import datetime
+import time
+import threading
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
@@ -19,6 +22,34 @@ DB_PATH = os.environ.get(
 )
 
 print(f"[Startup] Using database at: {DB_PATH}")
+
+# ---------------------------------------------------------------------------
+# File hashing (content-based deduplication)
+# ---------------------------------------------------------------------------
+
+_HASH_CHUNK = 4 * 1024 * 1024  # 4 MB from each end of the file
+
+
+def compute_file_hash(filepath: str) -> str:
+    """
+    Fast partial hash: SHA-256 of (file_size || first 4 MB || last 4 MB).
+    Reading only the edges keeps this under ~100 ms even for large files on
+    a network drive, while still reliably fingerprinting video content.
+    Returns a hex string, or '' if the file is unreadable.
+    """
+    try:
+        size = os.path.getsize(filepath)
+        h = hashlib.sha256()
+        h.update(size.to_bytes(8, "little"))
+        with open(filepath, "rb") as f:
+            h.update(f.read(_HASH_CHUNK))
+            if size > _HASH_CHUNK:
+                f.seek(max(0, size - _HASH_CHUNK))
+                h.update(f.read(_HASH_CHUNK))
+        return h.hexdigest()
+    except Exception:
+        return ""
+
 
 # ---------------------------------------------------------------------------
 # Database helpers
@@ -43,6 +74,7 @@ def get_db():
 
 def init_db():
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS settings (
                 key   TEXT PRIMARY KEY,
@@ -73,7 +105,8 @@ def init_db():
                 hostname     TEXT NOT NULL DEFAULT '',
                 result       TEXT NOT NULL DEFAULT 'success',
                 note         TEXT NOT NULL DEFAULT '',
-                processed_at TEXT NOT NULL
+                processed_at TEXT NOT NULL,
+                file_hash    TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS transcode_queue (
@@ -208,6 +241,19 @@ def init_db():
         except Exception as idx_err:
             print(f"[DB Migration] filepath unique index note: {idx_err}")
 
+        # Migration: add file_hash column to processed_files (existing databases).
+        # Fresh databases already have the column from CREATE TABLE above.
+        try:
+            conn.execute("SELECT file_hash FROM processed_files LIMIT 1")
+        except sqlite3.OperationalError:
+            conn.execute("ALTER TABLE processed_files ADD COLUMN file_hash TEXT NOT NULL DEFAULT ''")
+            conn.commit()
+            print("[DB Migration] Added file_hash column to processed_files")
+
+        # Always ensure the index exists (covers both migrated and fresh databases).
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_processed_hash ON processed_files(file_hash) WHERE file_hash != ''")
+        conn.commit()
+
         default_file_types = "\n".join([
             ".mkv", ".mp4", ".mov", ".m4v", ".mpg", ".mpeg",
             ".avi", ".flv", ".webm", ".wmv", ".vob", ".evo",
@@ -312,6 +358,96 @@ def get_video_extensions() -> set:
     return exts if exts else DEFAULT_VIDEO_EXTENSIONS
 
 
+_scan_cache: list = []
+_scan_cache_lock = threading.Lock()
+SCAN_CACHE_TTL = 60  # seconds between background filesystem refreshes
+
+_scan_running = False
+_scan_running_lock = threading.Lock()
+_scan_progress: dict = {"found": 0, "checked": 0}
+
+
+def _refresh_scan_cache_loop():
+    """Daemon thread: keeps the pending-files list fresh without blocking HTTP requests."""
+    while True:
+        try:
+            with _scan_running_lock:
+                already = _scan_running
+            if not already:
+                fresh = scan_queue(limit=1000)
+                with _scan_cache_lock:
+                    global _scan_cache
+                    _scan_cache = fresh
+        except Exception as e:
+            print(f"[scan_cache] refresh error: {e}")
+        time.sleep(SCAN_CACHE_TTL)
+
+
+def _run_triggered_scan():
+    """Background thread for a user-triggered folder rescan with incremental cache updates."""
+    global _scan_running, _scan_cache, _scan_progress
+    try:
+        folders_raw = get_setting("source_folders", "")
+        video_exts = get_video_extensions()
+        folders = [f.strip() for f in folders_raw.splitlines() if f.strip()]
+
+        with get_db() as conn:
+            processed_rows = conn.execute("SELECT filepath FROM processed_files").fetchall()
+            processed_files = {row["filepath"] for row in processed_rows}
+            hash_rows = conn.execute(
+                "SELECT file_hash FROM processed_files WHERE file_hash != ''"
+            ).fetchall()
+            processed_hashes = {row["file_hash"] for row in hash_rows}
+            transcode_rows = conn.execute("SELECT filepath FROM transcode_queue").fetchall()
+            transcode_queued = {row["filepath"] for row in transcode_rows}
+            assigned_rows = conn.execute("SELECT filepath FROM current_assignments").fetchall()
+            currently_assigned = {row["filepath"] for row in assigned_rows}
+
+        excluded = processed_files | transcode_queued | currently_assigned
+
+        files = []
+        checked = 0
+        for folder in folders:
+            if not os.path.isdir(folder):
+                continue
+            for root, dirs, filenames in os.walk(folder):
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                for fname in filenames:
+                    ext = os.path.splitext(fname)[1].lower()
+                    if ext not in video_exts:
+                        continue
+                    full_path = os.path.join(root, fname)
+                    checked += 1
+                    _scan_progress["checked"] = checked
+
+                    if full_path in excluded:
+                        continue
+
+                    if processed_hashes:
+                        h = compute_file_hash(full_path)
+                        if h and h in processed_hashes:
+                            continue
+
+                    files.append(full_path)
+                    _scan_progress["found"] = len(files)
+                    with _scan_cache_lock:
+                        _scan_cache = list(files)
+
+                    if len(files) >= 1000:
+                        break
+
+        with _scan_cache_lock:
+            _scan_cache = list(files)
+        _scan_progress["found"] = len(files)
+        _scan_progress["checked"] = checked
+        print(f"[scan] triggered scan done: {len(files)} found, {checked} checked")
+    except Exception as e:
+        print(f"[scan] triggered scan error: {e}")
+    finally:
+        with _scan_running_lock:
+            _scan_running = False
+
+
 def scan_queue(limit=500):
     """
     Return list of video files that are candidates for Transcode Scan.
@@ -329,10 +465,17 @@ def scan_queue(limit=500):
     folders = [f.strip() for f in folders_raw.splitlines() if f.strip()]
     
     with get_db() as conn:
-        # Files that have been fully processed
+        # Files that have been fully processed (path-based exclusion)
         processed_rows = conn.execute("SELECT filepath FROM processed_files").fetchall()
         processed_files = {row["filepath"] for row in processed_rows}
-        
+
+        # Content-based exclusion: hashes of already-processed files.
+        # Used to skip files that have been renamed/moved but have the same content.
+        hash_rows = conn.execute(
+            "SELECT file_hash FROM processed_files WHERE file_hash != ''"
+        ).fetchall()
+        processed_hashes = {row["file_hash"] for row in hash_rows}
+
         # Files that have already been selected for transcoding via Transcode Scan
         transcode_rows = conn.execute("SELECT filepath FROM transcode_queue").fetchall()
         transcode_queued_files = {row["filepath"] for row in transcode_rows}
@@ -340,9 +483,9 @@ def scan_queue(limit=500):
         # Files that are currently being worked on by any agent (any work_type)
         assigned_rows = conn.execute("SELECT filepath FROM current_assignments").fetchall()
         currently_assigned = {row["filepath"] for row in assigned_rows}
-    
+
     excluded = processed_files | transcode_queued_files | currently_assigned
-    
+
     files = []
     for folder in folders:
         if not os.path.isdir(folder):
@@ -354,11 +497,20 @@ def scan_queue(limit=500):
                 if ext not in video_exts:
                     continue
                 full_path = os.path.join(root, fname)
-                
-                if full_path not in excluded:
-                    files.append(full_path)
-                    if len(files) >= limit:
-                        return files
+
+                if full_path in excluded:
+                    continue
+
+                # Content-based deduplication: skip files whose hash matches an
+                # already-processed file, even if the path/filename has changed.
+                if processed_hashes:
+                    h = compute_file_hash(full_path)
+                    if h and h in processed_hashes:
+                        continue
+
+                files.append(full_path)
+                if len(files) >= limit:
+                    return files
     return files
 
 # ---------------------------------------------------------------------------
@@ -453,8 +605,9 @@ def assign_next_file(hostname: str, done_ext: str, work_type: str = "cpu") -> st
                 conn.execute("DELETE FROM transcode_queue WHERE filepath=?", (f,))
                 conn.commit()
 
-    # 2. Fall back to live pending queue scan
-    pending = scan_queue(limit=1000)
+    # 2. Fall back to cached pending queue (background thread keeps this fresh)
+    with _scan_cache_lock:
+        pending = list(_scan_cache)
     for f in pending:
         if f in assigned_files or f in my_assigned_files:
             continue
@@ -787,11 +940,34 @@ def api_queue():
     limit = int(get_setting("queue_limit", "500"))
     if limit <= 0:
         limit = 500
-    files = scan_queue(limit=limit + 1)
-    limited = len(files) > limit
-    if limited:
-        files = files[:limit]
-    return jsonify({"files": files, "total": len(files), "limited": limited, "limit": limit})
+    with _scan_cache_lock:
+        cached = list(_scan_cache)
+    limited = len(cached) > limit
+    files = cached[:limit] if limited else cached
+    return jsonify({"files": files, "total": len(cached), "limited": limited, "limit": limit})
+
+
+@app.route("/api/scan-now", methods=["POST"])
+def api_scan_now():
+    global _scan_running, _scan_progress
+    with _scan_running_lock:
+        if _scan_running:
+            return jsonify({"started": False, "running": True})
+        _scan_running = True
+        _scan_progress = {"found": 0, "checked": 0}
+    threading.Thread(target=_run_triggered_scan, daemon=True, name="triggered-scan").start()
+    return jsonify({"started": True, "running": True})
+
+
+@app.route("/api/scan-status", methods=["GET"])
+def api_scan_status():
+    with _scan_running_lock:
+        running = _scan_running
+    return jsonify({
+        "running": running,
+        "found": _scan_progress.get("found", 0),
+        "checked": _scan_progress.get("checked", 0),
+    })
 
 
 @app.route("/api/transcode-queue", methods=["GET"])
@@ -1077,12 +1253,13 @@ def api_processed_post():
     hostname = data.get("hostname", "unknown")
     result = data.get("result", "success")
     note = data.get("note", "")
+    file_hash = data.get("file_hash", "")
     now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     with get_db() as conn:
         conn.execute(
-            """INSERT INTO processed_files (filepath, filename, hostname, result, note, processed_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (filepath, filename, hostname, result, note, now),
+            """INSERT INTO processed_files (filepath, filename, hostname, result, note, processed_at, file_hash)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (filepath, filename, hostname, result, note, now, file_hash),
         )
         # Remove from transcode queue if it exists there
         if filepath:
@@ -1263,12 +1440,13 @@ def api_transcode_scan():
                     if stderr_snippet:
                         note += f": {stderr_snippet}"
                     now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    
+                    fhash = compute_file_hash(filepath)
+
                     with get_db() as conn:
                         conn.execute(
-                            """INSERT INTO processed_files (filepath, filename, hostname, result, note, processed_at)
-                               VALUES (?, ?, ?, ?, ?, ?)""",
-                            (filepath, filename, "TranscodeScan", "failure", note, now),
+                            """INSERT INTO processed_files (filepath, filename, hostname, result, note, processed_at, file_hash)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (filepath, filename, "TranscodeScan", "failure", note, now, fhash),
                         )
                         conn.commit()
                     
@@ -1317,12 +1495,13 @@ def api_transcode_scan():
                     filename = os.path.basename(filepath)
                     note = f"Already {exc_container.upper()} / video:{video_codec} / audio:{audio_codec} — matches exclusion criteria"
                     now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    
+                    fhash = compute_file_hash(filepath)
+
                     with get_db() as conn:
                         conn.execute(
-                            """INSERT INTO processed_files (filepath, filename, hostname, result, note, processed_at)
-                               VALUES (?, ?, ?, ?, ?, ?)""",
-                            (filepath, filename, "TranscodeScan", "no-change", note, now),
+                            """INSERT INTO processed_files (filepath, filename, hostname, result, note, processed_at, file_hash)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (filepath, filename, "TranscodeScan", "no-change", note, now, fhash),
                         )
                         conn.commit()
                     
@@ -1436,6 +1615,9 @@ if __name__ == "__main__":
     init_db()
     clear_stale_assignments()   # Clean up any assignments from a previous crash/restart
 
+    # Background thread warms the cache immediately then refreshes every SCAN_CACHE_TTL seconds.
+    threading.Thread(target=_refresh_scan_cache_loop, daemon=True, name="scan-cache").start()
+
     import socket
     try:
         hostname = socket.gethostname()
@@ -1446,4 +1628,4 @@ if __name__ == "__main__":
     print("  HandBrake Transcode Dashboard")
     print(f"  http://{local_ip}:5000  (or http://localhost:5000)")
     print("=" * 60)
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(host="0.0.0.0", port=5000, debug=False, threaded=True)

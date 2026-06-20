@@ -814,6 +814,7 @@
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; gap:8px;">
             <div style="display:flex; gap:8px;">
               <button id="active-work-scan-btn" class="btn btn-success btn-sm" onclick="transcodeScan()">🔍 Transcode Scan</button>
+              <button id="folder-rescan-btn" class="btn btn-ghost btn-sm" onclick="triggerFolderScan()">📂 Rescan Folders</button>
               <button id="active-work-refresh-btn" class="btn btn-ghost btn-sm" onclick="refreshCurrentQueue()">🔄 Refresh</button>
             </div>
           </div>
@@ -926,7 +927,7 @@
             <thead><tr>
               <th style="width:180px;">Filename</th>
               <th>Path</th>
-              <th style="width:160px;">Codecs</th>
+              <th style="width:200px;">Reason</th>
               <th style="width:160px;">Added At</th>
               <th style="width:120px;">Assigned To</th>
               <th style="width:80px;">Actions</th>
@@ -1110,11 +1111,37 @@
 <script>
 let isPaused = false;
 let allProcessedRows = [];
+let currentSettings = {};
 window.cpuPresetMode = 'preset';
 window.gpuPresetMode = 'preset';
 // Track encode start times per agent for ETA calculation
 const agentEncodeStart = {};
 const agentLastProgress = {};
+
+// Build a human-readable explanation of why a queued file needs transcoding.
+// Compares the file's current container / codecs against the target exclusion settings.
+function buildTranscodeReason(file) {
+  const tgtContainer = (currentSettings.exclusion_container || currentSettings.output_extension || '').toLowerCase();
+  const tgtVideo     = (currentSettings.exclusion_video_codec || '').toLowerCase();
+  const tgtAudio     = (currentSettings.exclusion_audio_codec || '').toLowerCase();
+
+  const srcContainer = (file.container || '').toLowerCase();
+  const srcVideo     = (file.video_codec || '').toLowerCase();
+  const srcAudio     = (file.audio_codec || '').toLowerCase();
+
+  const parts = [];
+  if (srcContainer && tgtContainer && srcContainer !== tgtContainer)
+    parts.push(`container: ${srcContainer.toUpperCase()} → ${tgtContainer.toUpperCase()}`);
+  if (srcVideo && tgtVideo && srcVideo !== tgtVideo)
+    parts.push(`video: ${srcVideo} → ${tgtVideo}`);
+  if (srcAudio && tgtAudio && srcAudio !== tgtAudio)
+    parts.push(`audio: ${srcAudio} → ${tgtAudio}`);
+
+  if (parts.length > 0) return parts.join(', ');
+
+  // Fallback: show raw values when we have data but couldn't pinpoint a mismatch
+  return [srcContainer.toUpperCase(), srcVideo, srcAudio].filter(Boolean).join(' / ');
+}
 
 // ---- Tabs ----
 function switchTab(name, btn) {
@@ -1568,7 +1595,8 @@ async function loadTranscodeQueue(silent = false, force = false) {
       document.getElementById('queue-list').innerHTML = files.map(f => {
         let codecInfo = '';
         if (f.container || f.video_codec || f.audio_codec) {
-          codecInfo = `<span style="color:var(--text2);font-size:0.7rem;margin-left:8px;" title="Container: ${escHtml(f.container)}, Video: ${escHtml(f.video_codec)}, Audio: ${escHtml(f.audio_codec)}">[${escHtml(f.container)} / ${escHtml(f.video_codec)} / ${escHtml(f.audio_codec)}]</span>`;
+          const reason = buildTranscodeReason(f);
+          if (reason) codecInfo = `<span style="color:var(--text2);font-size:0.7rem;margin-left:8px;">[${escHtml(reason)}]</span>`;
         }
         let assignment = '';
         if (f.assigned_to) {
@@ -1874,6 +1902,71 @@ async function loadQueue(silent = false) {
   }
 }
 
+let _folderScanPoller = null;
+
+async function triggerFolderScan() {
+  const btn = document.getElementById('folder-rescan-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Scanning...'; }
+
+  document.getElementById('queue-count').textContent = 'Scanning folders...';
+  document.getElementById('queue-list').innerHTML =
+    '<div class="empty-state"><div class="icon">🔍</div>Starting folder scan...</div>';
+
+  try {
+    const res = await fetch('/api/scan-now', { method: 'POST' });
+    const data = await res.json();
+    if (!data.running) {
+      if (btn) { btn.disabled = false; btn.textContent = '📂 Rescan Folders'; }
+      return;
+    }
+  } catch(e) {
+    if (btn) { btn.disabled = false; btn.textContent = '📂 Rescan Folders'; }
+    return;
+  }
+
+  if (_folderScanPoller) clearInterval(_folderScanPoller);
+  _folderScanPoller = setInterval(async () => {
+    try {
+      const [statusRes, queueRes] = await Promise.all([
+        fetch('/api/scan-status'),
+        fetch('/api/queue'),
+      ]);
+      const status = await statusRes.json();
+      const qData = await queueRes.json();
+      const files = qData.files || [];
+
+      if (status.running) {
+        document.getElementById('queue-count').textContent =
+          `Scanning... ${status.found} found (${status.checked} checked)`;
+        if (files.length > 0) {
+          document.getElementById('queue-list').innerHTML = files.map(f =>
+            `<div class="queue-item"><span class="q-icon">🎞</span>${escHtml(f)}</div>`
+          ).join('');
+        } else {
+          document.getElementById('queue-list').innerHTML =
+            `<div class="empty-state"><div class="icon">🔍</div>Scanning... ${status.checked} files checked so far</div>`;
+        }
+      } else {
+        clearInterval(_folderScanPoller);
+        _folderScanPoller = null;
+        if (btn) { btn.disabled = false; btn.textContent = '📂 Rescan Folders'; }
+        pendingQueueFiles = files;
+        document.getElementById('queue-count').textContent =
+          `${qData.total} file${qData.total !== 1 ? 's' : ''} pending`;
+        if (files.length === 0) {
+          document.getElementById('queue-list').innerHTML =
+            '<div class="empty-state"><div class="icon">✅</div>No pending files found.</div>';
+        } else {
+          document.getElementById('queue-list').innerHTML = files.map(f =>
+            `<div class="queue-item"><span class="q-icon">🎞</span>${escHtml(f)}</div>`
+          ).join('');
+        }
+        updateQueueCounts();
+      }
+    } catch(e) { /* network hiccup — keep polling */ }
+  }, 800);
+}
+
 // Lightweight renderer for Pending Queue — does NOT hit the backend.
 // Used for tab switches and background re-renders so we don't constantly walk folders.
 function renderPendingQueue(files) {
@@ -1900,6 +1993,7 @@ async function loadSettingsTab() {
   try {
     const res = await fetch('/api/settings');
     const s = await res.json();
+    currentSettings = s;
     document.getElementById('s-max-files').value = s.max_files || '0';
     document.getElementById('s-output-ext').value = s.output_extension || 'mkv';
     document.getElementById('s-queue-limit').value = s.queue_limit || '500';
@@ -2363,16 +2457,13 @@ function renderTranscodeQueue(rows) {
   }
   document.getElementById('tq-tbody').innerHTML = rows.map(r => {
     const added = r.added_at ? formatLocalTime(r.added_at) : '';
-    let codecs = '';
-    if (r.container || r.video_codec || r.audio_codec) {
-      codecs = `${escHtml(r.container || '')} / ${escHtml(r.video_codec || '')} / ${escHtml(r.audio_codec || '')}`;
-    }
+    const reason = buildTranscodeReason(r);
     const assigned = r.assigned_to ? `<span style="color:var(--accent);">${escHtml(r.assigned_to)}</span>` : '<span style="opacity:0.4">—</span>';
     const fname = escHtml(r.filename || r.filepath.split(/[\\/]/).pop());
     return `<tr>
       <td><div class="pf-filename">${fname}</div></td>
       <td><div class="pf-filepath" title="${escHtml(r.filepath)}">${escHtml(r.filepath)}</div></td>
-      <td style="font-size:0.75rem;color:var(--text2);">${codecs}</td>
+      <td style="font-size:0.75rem;color:var(--text2);">${escHtml(reason)}</td>
       <td style="font-size:0.78rem;color:var(--text2);white-space:nowrap;">${added}</td>
       <td style="font-size:0.8rem;">${assigned}</td>
       <td><button class="btn btn-danger btn-sm tq-remove-btn" data-filepath="${escHtml(r.filepath)}">Remove</button></td>
@@ -2506,6 +2597,7 @@ async function init() {
   try {
     const res = await fetch('/api/settings');
     const s = await res.json();
+    currentSettings = s;
     isPaused = s.paused === 'true';
     updatePauseUI();
   } catch(e) {}

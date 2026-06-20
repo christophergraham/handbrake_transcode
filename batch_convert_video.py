@@ -13,6 +13,8 @@ Options:
     --poll        Seconds between queue polls when idle (default: 30)
 """
 
+import contextlib
+import hashlib
 import os
 import sys
 import re
@@ -55,6 +57,33 @@ logging.basicConfig(
 log = logging.getLogger("agent")
 
 # ---------------------------------------------------------------------------
+# File hashing (mirrors the server-side implementation)
+# ---------------------------------------------------------------------------
+
+_HASH_CHUNK = 4 * 1024 * 1024  # 4 MB from each end
+
+
+def compute_file_hash(filepath: str) -> str:
+    """
+    Fast partial hash: SHA-256 of (file_size || first 4 MB || last 4 MB).
+    Keeps runtime well under a second even for large files on a network drive.
+    Returns a hex string, or '' if the file is unreadable.
+    """
+    try:
+        size = os.path.getsize(filepath)
+        h = hashlib.sha256()
+        h.update(size.to_bytes(8, "little"))
+        with open(filepath, "rb") as f:
+            h.update(f.read(_HASH_CHUNK))
+            if size > _HASH_CHUNK:
+                f.seek(max(0, size - _HASH_CHUNK))
+                h.update(f.read(_HASH_CHUNK))
+        return h.hexdigest()
+    except Exception as e:
+        log.warning("Could not hash %s: %s", filepath, e)
+        return ""
+
+# ---------------------------------------------------------------------------
 # Dashboard API helpers
 # ---------------------------------------------------------------------------
 
@@ -88,7 +117,9 @@ def report_status(dashboard_url: str, status: str, current_file: str = "",
     }
     if extra:
         payload.update(extra)
-    return _api(dashboard_url, "/api/report", method="POST", payload=payload)
+    # File-request calls may wait for a slow filesystem scan on the server; give them more room.
+    timeout = 45 if request_file else 15
+    return _api(dashboard_url, "/api/report", method="POST", payload=payload, timeout=timeout)
 
 
 def _should_stop_current_work(dashboard_url: str) -> bool:
@@ -122,13 +153,14 @@ def post_log(dashboard_url: str, level: str, message: str):
     })
 
 
-def record_processed(dashboard_url: str, filepath: str, result: str, note: str = ""):
+def record_processed(dashboard_url: str, filepath: str, result: str, note: str = "", file_hash: str = ""):
     """POST a processed-file record to the dashboard."""
     _api(dashboard_url, "/api/processed", method="POST", payload={
         "hostname": HOSTNAME,
         "filepath": filepath,
         "result": result,   # success | failure | no-change
         "note": note,
+        "file_hash": file_hash,
     })
 
 
@@ -281,6 +313,25 @@ def check_exclusion(filepath: str, settings: dict, dashboard_url: str) -> bool:
 
 PROGRESS_RE  = re.compile(r"Encoding:.*?(\d+\.\d+)\s*%", re.IGNORECASE)
 PROGRESS_RE2 = re.compile(r"(\d+\.\d+)\s*%")
+
+
+@contextlib.contextmanager
+def _finalizing_heartbeat(dashboard_url: str, current_file: str, interval: int = 30):
+    """Send periodic 'running' heartbeats during slow file-move operations so the
+    dashboard staleness check (90 s) does not flip the agent to 'stopped'."""
+    stop_evt = threading.Event()
+
+    def _beat():
+        while not stop_evt.wait(interval):
+            report_status(dashboard_url, "running", current_file, 100.0)
+
+    t = threading.Thread(target=_beat, daemon=True, name="finalizing-heartbeat")
+    t.start()
+    try:
+        yield
+    finally:
+        stop_evt.set()
+        t.join(timeout=5)
 
 
 def parse_progress(line: str) -> float | None:
@@ -451,7 +502,10 @@ def transcode_file(
             temp_final_name = os.path.join(final_dir, os.path.basename(final_path) + ".transcoding")
 
             log.info("Moving transcoded file from temp location into target dir: %s -> %s", output_path, temp_final_name)
-            shutil.move(output_path, temp_final_name)
+            # Large files on network drives can take many minutes to copy.
+            # The heartbeat thread keeps the dashboard from marking us as stale (stopped).
+            with _finalizing_heartbeat(dashboard_url, input_path):
+                shutil.move(output_path, temp_final_name)
 
             # At this point a valid transcoded file exists in the target directory.
             # It is now safe to delete the original.
@@ -548,6 +602,13 @@ def worker_loop(dashboard_url: str, work_type: str, idle_poll: int):
                 time.sleep(idle_poll)
                 continue
 
+            # Hash the source file now, before encoding starts and before the
+            # original is deleted on success.  Stored against the processed record
+            # so renamed copies of the same file are skipped in future scans.
+            src_hash = compute_file_hash(next_file)
+            if src_hash:
+                log.info("[%s] Source hash: %s", work_type.upper(), src_hash[:16] + "…")
+
             # Determine which preset to use based on work type
             if work_type == "cpu":
                 preset_mode = resp.get("cpu_preset_mode", "preset")
@@ -591,10 +652,10 @@ def worker_loop(dashboard_url: str, work_type: str, idle_poll: int):
             )
 
             if success:
-                record_processed(dashboard_url, next_file, "success", f"{work_type.upper()} encode")
+                record_processed(dashboard_url, next_file, "success", f"{work_type.upper()} encode", file_hash=src_hash)
                 log.info(f"[{work_type.upper()}] Successfully processed: {os.path.basename(next_file)}")
             else:
-                record_processed(dashboard_url, next_file, "failure", f"{work_type.upper()} encode failed")
+                record_processed(dashboard_url, next_file, "failure", f"{work_type.upper()} encode failed", file_hash=src_hash)
 
         except Exception as e:
             log.exception(f"[{work_type.upper()}] Worker error: {e}")
